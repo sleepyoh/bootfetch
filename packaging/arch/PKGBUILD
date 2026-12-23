@@ -1,0 +1,27 @@
+# Maintainer: sleepyoh
+pkgname=bootfetch
+pkgver=r2.0000000
+pkgrel=1
+pkgdesc="A fetch tool for bootc-arch, a bootc image"
+arch=(any)
+url="https://github.com/sleepyoh/bootfetch"
+license=(GPL-3.0-or-later)
+depends=(python)
+makedepends=(git)
+optdepends=('libdrm: names of AMD graphics cards'
+            'hwdata: names of other graphics cards')
+source=("$pkgname::git+https://github.com/sleepyoh/bootfetch")
+sha256sums=('SKIP')
+
+# Commit count and hash, e.g. r12.abc1234
+pkgver() {
+  cd "$pkgname"
+  printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+package() {
+  cd "$pkgname"
+  install -Dm755 bootfetch "$pkgdir/usr/bin/bootfetch"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
