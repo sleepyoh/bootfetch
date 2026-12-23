@@ -10,6 +10,7 @@ bootfetch               the page
 bootfetch --animate     the seal climbs out of its crate first
 bootfetch --wake        wake the seal up (an old image: it dozes off again)
 bootfetch --no-logo     only the text
+bootfetch --color       colors and logo even when piped
 bootfetch --mood MOOD   preview a mood: awake, asleep, alarmed
 ```
 
@@ -26,7 +27,7 @@ bootfetch --mood MOOD   preview a mood: awake, asleep, alarmed
 All four links hold, each vouching for the next:
 
 1. **SecureBoot**: the firmware only starts signed boot files.
-2. **UKI**: bootc booted a unified kernel image, so the kernel command line is signed too.
+2. **UKI**: bootc recorded that it boots a unified kernel image, so the kernel command line is signed too.
 3. **composefs**: the mounted root has the digest that command line names.
 4. **verity**: the root is mounted with `verity=require`, so changed files fail to read.
 

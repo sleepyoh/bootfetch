@@ -1,16 +1,19 @@
 #!/usr/bin/python3 -I
 """bootfetch: a fetch tool for sealed bootc images. Reads files only: no root, no subprocesses."""
 
+import argparse
 import json
 import os
 import re
 import sys
 import time
 from calendar import timegm
+from glob import glob
 
 STATE = "/sysroot/state/deploy"
 LOADER_ENTRIES = "/sys/firmware/efi/efivars/LoaderEntries-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
 STAGED = "/run/composefs/staged-deployment"
+# bootc-arch keeps the package list in /usr, with the image. Plain Arch has it in /var
 PACMAN = ("/usr/lib/sysimage/lib/pacman/local", "/var/lib/pacman/local")
 POLICY = ("/etc/containers/policy.json", "/usr/share/containers/policy.json")  # the first one that exists counts
 STALE_DAYS = 14  # the seal falls asleep on an image older than this
@@ -33,6 +36,7 @@ COLORS = {
     "o": (216, 164, 228),  # power button
 }
 
+# The eyes change with the mood: E and F are their upper row, e the lower one
 SEAL = """
 ...................bb.............
 ...................bb.............
@@ -45,7 +49,7 @@ SEAL = """
 ...............hbbbbbbbbd.........
 ...............hbbbbbbbbd.........
 ..............hbbbbbbbbbbd........
-..............bbEebbbbEebd........
+..............bbEFbbbbEFbd........
 .bb..bb......hbbeebbbbeebbd.......
 bbbb.bbb.....hbbbbmkkmbbbbd.......
 .bbbbbb.....hbbbbmmkkmmbbbbd......
@@ -74,7 +78,8 @@ PvlvvpvlvvpvooppppppoovvlvvpvlvvpP
 PvlvvpvlvvpvvoooooooovvvlvvpvlvvpP
 """.split()
 
-FLIPPERS = {20: "bbb", 21: "bbbb", 22: "dbbb", 23: ".ddd"}
+# The left one, hanging over the rim. The right one is its mirror image
+FLIPPER = ["bbb", "bbbb", "dbbb", ".ddd"]
 WIDTH, HEIGHT = 34, 36
 LIVERY = [(23, 147, 209), (92, 190, 236), (147, 51, 170), (216, 164, 228)]
 
@@ -85,8 +90,8 @@ def livery(digest, count):
     return [LIVERY[bits >> (126 - 2 * i) & 3] for i in range(count)]
 
 
-def draw(mood, digest, rise=0):
-    """The logo as rows of colors, None where it's see-through. `rise` sinks the seal that many pixels."""
+def draw(mood, digest, sunk=0):
+    """The logo as rows of colors, None where it's see-through. The seal sits `sunk` pixels down in the crate."""
     grid = [[None] * WIDTH for _ in range(HEIGHT)]
 
     def put(x, y, color):
@@ -99,34 +104,33 @@ def draw(mood, digest, rise=0):
                 if c != ".":
                     put(x, CRATE_TOP + y, COLORS[c])
 
-    crate(0, 2)
-    eyes = {"awake": "wk", "asleep": "bk", "alarmed": "kw"}[mood]
-    for y, row in enumerate(SEAL):
-        if y + rise >= CRATE_TOP + 2:
+    # Back to front: the crate's back rim, the seal, the crate's front, the flippers
+    front = 2
+    crate(0, front)
+    eyes = dict(zip("EFe", {"awake": "wkk", "asleep": "bbk", "alarmed": "kww"}[mood]))
+    for y, row in enumerate(SEAL, sunk):
+        if y >= CRATE_TOP + front:
             break
         for x, c in enumerate(row):
-            if c == "E":
-                c = eyes[0]
-            elif c == "e":
-                # asleep: only the lower half of the eye is drawn, as a closed lid
-                c = eyes[0] if mood == "asleep" and "E" in row else eyes[1]
             if c != ".":
-                put(x, y + rise, COLORS[c])
-    crate(2, len(CRATE))
-    if rise < 6:
-        for y, row in FLIPPERS.items():
+                put(x, y, COLORS[eyes.get(c, c)])
+    crate(front, len(CRATE))
+    if sunk < 6:  # high enough to reach over the rim
+        for y, row in enumerate(FLIPPER, CRATE_TOP + 1):
             for x, c in enumerate(row):
                 if c != ".":
                     put(9 + x, y, COLORS[c])
                     put(30 - x, y, COLORS[c])
-    # The bottom rail carries the image's livery
-    stripes = livery(digest, 32) if digest else [COLORS["p"]] * 32
+
+    # Below the crate's front: a rail with the image's livery, the bottom edge and the feet
+    rail = CRATE_TOP + len(CRATE)
+    stripes = livery(digest, WIDTH - 2) if digest else [COLORS["p"]] * (WIDTH - 2)
     for x in range(WIDTH):
-        for y in (31, 32):
+        for y in (rail, rail + 1):
             put(x, y, COLORS["P"] if x in (0, WIDTH - 1) else stripes[x - 1])
-        put(x, 33, COLORS["P"])
-    for x in (*range(0, 5), *range(WIDTH - 5, WIDTH)):
-        put(x, 34, COLORS["P"])
+        put(x, rail + 2, COLORS["P"])
+        if x < 5 or x >= WIDTH - 5:
+            put(x, rail + 3, COLORS["P"])
     return grid
 
 
@@ -144,6 +148,7 @@ class Paint:
     def code(self, rgb, layer):
         if self.true:
             return "%d;2;%d;%d;%d" % (layer, *rgb)
+        # The nearest of the 256-color cube's levels: 0, 95, 135, 175, 215, 255
         r, g, b = (0 if c < 48 else 1 if c < 115 else (c - 35) // 40 for c in rgb)
         return f"{layer};5;{16 + 36 * r + 6 * g + b}"
 
@@ -197,13 +202,15 @@ def origin(deployment):
     path = f"{STATE}/{deployment}"
     text = read(f"{path}/{deployment}.origin")
     try:
-        when = os.stat(f"{path}/{deployment}.origin").st_mtime
+        deployed = os.stat(f"{path}/{deployment}.origin").st_mtime
     except OSError:
-        when = 0
+        deployed = 0
+    # Without the transport: ostree-unverified-image:docker://..., ostree-unverified-registry:...
     reference = find(r"^container-image-reference *= *(\S+)", text).rpartition("//")[2]
+    reference = re.sub(r"^ostree-(unverified-registry|remote-registry:[^:]+):", "", reference)
     return {
         "id": deployment,
-        "when": when,
+        "deployed": deployed,
         "registry": reference.rpartition("/")[0],
         "image": reference.rpartition("/")[2],
         "digest": find(r"^manifest_digest *= *sha256:([0-9a-f]+)", text),
@@ -212,10 +219,13 @@ def origin(deployment):
 
 
 def system():
+    """The image and its deployments. `booted` is one of the deployments or None, `staged` only an id."""
     release = read("/etc/os-release")
     cmdline = read("/proc/cmdline")
     mounts = [line.split() for line in read("/proc/self/mounts").splitlines()]
     root = next((m for m in reversed(mounts) if m[1] == "/"), ["", "/", "", ""])
+    # The kernel command line can have both, with different digests: composefs.digest= is the one that
+    # names the deployment, so it goes first
     booted = find(r"\bcomposefs\.digest=\S*:([0-9a-f]+)", cmdline) or find(r"\bcomposefs=\??([0-9a-f]+)", cmdline)
     try:
         ids = [e for e in os.listdir(STATE) if re.fullmatch("[0-9a-f]+", e)]
@@ -228,7 +238,7 @@ def system():
     entries = read(LOADER_ENTRIES, "rb")[4:].decode("utf-16-le", "replace")
     if entries:
         ids = [i for i in ids if i in entries or i in (booted, staged)]
-    deployments = sorted((origin(i) for i in ids), key=lambda d: -d["when"])
+    deployments = sorted((origin(i) for i in ids), key=lambda d: -d["deployed"])
     here = next((d for d in deployments if d["id"] == booted), None)
     return {
         "name": find(r'^IMAGE_ID="?([^"\n]+)', release) or find(r'^PRETTY_NAME="?([^"\n]+)', release) or "Linux",
@@ -248,22 +258,27 @@ def system():
 
 
 def signature(registry, image):
-    """The signature an update must carry: "cosign", "GPG", "" for none, None if the policy can't be read."""
+    """The signature an update must carry: "cosign", "GPG" or "" for none.
+
+    "reject" if the policy refuses every image from there, None if it can't be read.
+    """
     path = next(filter(os.path.exists, POLICY), "")
     try:
         policy = json.loads(read(path))
         scopes = policy.get("transports", {}).get("docker", {})
         # The most specific scope wins: image with tag, image, each parent up to the host, *.domain, all
-        name = f"{registry}/{image}"
+        name = f"{registry}/{image}" + ("" if ":" in image else ":latest")
         repo = re.sub(r"(:[^:/]+)?(@.*)?$", "", name)
         parts = repo.split("/")
-        host = parts[0].split(".")
+        host = parts[0].partition(":")[0].split(".")  # *.domain leaves out the port
         names = [name, *("/".join(parts[:n]) for n in range(len(parts), 0, -1)),
                  *("*." + ".".join(host[n:]) for n in range(1, len(host))), ""]
         rules = next((scopes[n] for n in names if n in scopes), policy["default"])
         kinds = [rule["type"] for rule in rules]
     except (ValueError, KeyError, TypeError, AttributeError):
         return None
+    if "reject" in kinds:
+        return "reject"
     return "cosign" if "sigstoreSigned" in kinds else "GPG" if "signedBy" in kinds else ""
 
 
@@ -289,8 +304,10 @@ def cpu():
 
 def gpus():
     names = []
-    for card in sorted(c for c in (os.listdir("/sys/class/drm") if os.path.isdir("/sys/class/drm") else []) if re.fullmatch(r"card\d+", c)):
-        device = f"/sys/class/drm/{card}/device"
+    for card in sorted(glob("/sys/class/drm/card*")):
+        if "-" in os.path.basename(card):
+            continue  # a connector, like card1-DP-1
+        device = f"{card}/device"
         vendor, _, model = find(r"^PCI_ID=(\S+)", read(f"{device}/uevent")).partition(":")
         if not model:
             continue
@@ -314,9 +331,28 @@ def desktop():
 
 # --- The page -----------------------------------------------------------------------------------
 
+def deployment_lines(info, paint):
+    booted, staged = info["booted"], info["staged"]
+    # The booted and staged ones always show, then the newest of the rest
+    shown = sorted(info["deployments"], key=lambda d: d is not booted and d["id"] != staged)[:4]
+    lines = []
+    for d in sorted(shown, key=lambda d: -d["deployed"]):
+        if d is booted:
+            mark, note, color = paint("●", GREEN), paint("booted", GREEN), None
+        elif d["id"] == staged:
+            mark, note, color = paint("◆", AMBER), paint("next boot", AMBER), None
+        else:
+            mark, note, color = paint("○", GREY), "", GREY
+        stripes = "".join(paint("█", c) for c in livery(d["digest"], 8)) if paint.on else ""
+        date = time.strftime("%b %d %H:%M", time.localtime(d["deployed"]))
+        parts = (mark, stripes, paint(f"{d['digest'][:8]:<8}", color), paint(date, color), note)
+        lines.append(" ".join(filter(None, parts)))
+    return lines
+
+
 def page(info, paint, now):
     lines = []
-    booted, staged = info["booted"], info["staged"]
+    booted = info["booted"]
 
     def row(key, value):
         if value:
@@ -347,7 +383,8 @@ def page(info, paint, now):
         row("From", booted["registry"])
         signed = signature(booted["registry"], booted["image"])
         if signed is not None:
-            row("Updates", paint("✓", GREEN) + f" {signed} signature required" if signed
+            row("Updates", paint("✗", RED) + " refused by the policy" if signed == "reject"
+                else paint("✓", GREEN) + f" {signed} signature required" if signed
                 else paint("✗", AMBER) + " no signature required")
     else:
         row("Image", "no bootc deployment found")
@@ -368,18 +405,7 @@ def page(info, paint, now):
         ]
 
     if info["deployments"]:
-        lines += ["", paint("Deployments", LILAC)]
-        # The booted and staged ones always show, then the newest of the rest
-        shown = sorted(info["deployments"], key=lambda d: d["id"] not in (staged, booted and booted["id"]))[:4]
-        for d in sorted(shown, key=lambda d: -d["when"]):
-            here, next_up = d is booted, d["id"] == staged
-            stripes = "".join(paint("█", c) for c in livery(d["digest"], 8)) if paint.on else ""
-            note = paint("booted", GREEN) if here else paint("next boot", AMBER) if next_up else ""
-            text = f"{d['digest'][:8]:<8}"
-            lines.append(" ".join(filter(None, (
-                paint("●", GREEN) if here else paint("◆", AMBER) if next_up else paint("○", GREY),
-                stripes, text if here or next_up else paint(text, GREY),
-                paint(time.strftime("%b %d %H:%M", time.localtime(d["when"])), None if here else GREY), note))))
+        lines += ["", paint("Deployments", LILAC), *deployment_lines(info, paint)]
     lines.append("")
 
     row("Kernel", host.release)
@@ -389,7 +415,10 @@ def page(info, paint, now):
         row("GPU", name)
     memory = {k: int(v) * 1024 for k, v in re.findall(r"^(\w+): +(\d+) kB", read("/proc/meminfo"), re.M)}
     row("Memory", gauge(memory.get("MemTotal", 0) - memory.get("MemAvailable", 0), memory.get("MemTotal", 0)))
-    for _, where, *_ in info["mounts"]:
+    for _, where, kind, *_ in info["mounts"]:
+        if kind == "autofs":
+            continue  # a disk that mounts on demand: once mounted, it has a line of its own too
+        where = where.replace("\\040", " ")
         if where == "/sysroot" or re.match(r"(/var)?/mnt/[^/]+$", where):
             try:
                 fs = os.statvfs(where)
@@ -408,8 +437,35 @@ def mood_of(info, now):
     return "asleep" if when and now - when > STALE_DAYS * 86400 else "awake"
 
 
+def animate(frame, mood, climb, wake):
+    """Play the frames on top of each other, and leave the cursor where they started."""
+    # (how far the seal is down in the crate, mood, seconds)
+    steps = []
+    if climb:
+        face = "asleep" if wake else mood
+        steps += [(20, face, .3), (17, face, .1), (14, face, .1), (10, face, .5)]
+        steps += [(sunk, face, .04) for sunk in range(9, 0, -1)]
+    if wake:
+        # One eye-opening, back to sleep, then a start. On an old image it dozes off again
+        steps += [(0, "asleep", 1.2), (0, "awake", .15), (0, "asleep", .8), (0, "alarmed", .7),
+                  (0, "awake", .6), (0, "asleep", .12), (0, "awake", .6)]
+    elif mood != "asleep":
+        steps += [(0, mood, .5), (0, "asleep", .12)]  # a blink
+    try:
+        sys.stdout.write("\033[?25l")  # hide the cursor
+        for sunk, face, pause in steps:
+            lines = frame(sunk, face)
+            # Clear the rest of each line, then go back up to the first one
+            sys.stdout.write("\033[K\n".join(lines) + f"\033[{len(lines) - 1}A\r")
+            sys.stdout.flush()
+            time.sleep(pause)
+    except KeyboardInterrupt:
+        pass  # skips to the page
+    finally:
+        sys.stdout.write("\033[J\033[?25h")  # clear what's below, show the cursor
+
+
 def main():
-    import argparse
     parser = argparse.ArgumentParser(prog="bootfetch", description="A fetch tool for sealed bootc images.")
     parser.add_argument("-a", "--animate", action="store_true", help="the seal climbs out of its crate first")
     parser.add_argument("-w", "--wake", action="store_true", help="wake the seal up")
@@ -419,61 +475,46 @@ def main():
     args = parser.parse_args()
 
     tty = sys.stdout.isatty()
-    paint = Paint(args.color or tty and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb")
+    paint = Paint(args.color or tty and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb")
     now = time.time()
     info = system()
     text = page(info, paint, now)
-    if args.no_logo or not paint.on:
+    try:
+        columns, rows = os.get_terminal_size(sys.stdout.fileno())
+    except OSError:
+        columns, rows = 80, 100
+    if args.no_logo or not paint.on or columns <= WIDTH + 1:
         print("\n".join(text))
         return
 
     mood = args.mood or mood_of(info, now)
     digest = info["booted"]["digest"] if info["booted"] else ""
-    try:
-        columns, rows = os.get_terminal_size(sys.stdout.fileno())
-    except OSError:
-        columns, rows = 80, 100
-    beside = columns >= WIDTH + 3 + 40
-    top = max(0, (len(text) - HEIGHT // 2) // 2) if beside else 0
+    # The text goes beside the logo if its longest line fits there, else below
+    widest = max(len(re.sub(r"\033\[[0-9;]*m", "", line)) for line in text)
+    beside = columns > WIDTH + 3 + widest
 
-    def frame(rise, mood=mood):
-        logo = paint.logo(draw(mood, digest, rise))
+    def frame(sunk, mood):
+        logo = paint.logo(draw(mood, digest, sunk))
         if not beside:
             return ["", *(" " + line for line in logo), "", *(" " + line for line in text), ""]
-        logo = [" " * WIDTH] * top + logo
-        logo += [" " * WIDTH] * (len(text) - len(logo))
-        page_ = text + [""] * (len(logo) - len(text))
-        return ["", *(f" {a}  {b}".rstrip() for a, b in zip(logo, page_)), ""]
+        above = max(0, (len(text) - len(logo)) // 2)
+        height = max(len(text), len(logo))
+        logo = [" " * WIDTH] * above + logo
+        logo += [" " * WIDTH] * (height - len(logo))
+        right = text + [""] * (height - len(text))
+        return ["", *(f" {a}  {b}".rstrip() for a, b in zip(logo, right)), ""]
 
-    if (args.animate or args.wake) and tty and rows > len(frame(0)):
-        # (how far the seal is down, mood, seconds): it peeks, climbs out and blinks
-        steps = []
-        if args.animate:
-            face = "asleep" if args.wake else mood
-            steps += [(20, face, .3), (17, face, .1), (14, face, .1), (10, face, .5)]
-            steps += [(r, face, .04) for r in range(9, 0, -1)]
-        if args.wake:
-            # One eye-opening, back to sleep, then a start. On an old image it dozes off again
-            steps += [(0, "asleep", 1.2), (0, "awake", .15), (0, "asleep", .8), (0, "alarmed", .7),
-                      (0, "awake", .6), (0, "asleep", .12), (0, "awake", .6)]
-        elif mood != "asleep":
-            steps += [(0, mood, .5), (0, "asleep", .12)]
-        try:
-            sys.stdout.write("\033[?25l")
-            for rise, face, pause in steps:
-                lines = frame(rise, face)
-                sys.stdout.write("\033[K\n".join(lines) + f"\033[{len(lines) - 1}A\r")
-                sys.stdout.flush()
-                time.sleep(pause)
-        except KeyboardInterrupt:
-            pass
-        finally:
-            sys.stdout.write("\033[J\033[?25h")
-    print("\n".join(frame(0)))
+    final = frame(0, mood)
+    # A frame that scrolls or wraps can't be drawn over
+    fits = rows > len(final) and (beside or columns > widest + 1)
+    if (args.animate or args.wake) and tty and fits:
+        animate(frame, mood, args.animate, args.wake)
+    print("\n".join(final))
 
 
 if __name__ == "__main__":
     try:
         main()
+        sys.stdout.flush()  # here, so a closed pipe is caught below and not at exit
     except BrokenPipeError:
         os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
