@@ -370,8 +370,7 @@ def page(info, paint, now):
                 + f" {used / size:.{digits}f} / {total / size:.{digits}f} {unit}")
 
     lines += [
-        paint(f" {info['name']} ", COLORS["w"], COLORS["p"], bold=True)
-        + (paint(f" {info['version']} ", COLORS["k"], COLORS["o"]) if info["version"] else ""),
+        paint(f" {info['name']}  {info['version']}".rstrip() + " ", COLORS["w"], COLORS["p"], bold=True),
         "",
     ]
 
