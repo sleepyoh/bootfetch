@@ -369,10 +369,7 @@ def page(info, paint, now):
         return (paint("━" * full, color) + paint("╌" * (8 - full), GREY)
                 + f" {used / size:.{digits}f} / {total / size:.{digits}f} {unit}")
 
-    host = os.uname()
-    user = os.environ.get("USER") or str(os.getuid())
     lines += [
-        paint(user, BLUE, bold=True) + paint("@", GREY) + paint(host.nodename, BLUE, bold=True),
         paint(f" {info['name']} ", COLORS["w"], COLORS["p"], bold=True)
         + (paint(f" {info['version']} ", COLORS["k"], COLORS["o"]) if info["version"] else ""),
         "",
@@ -408,7 +405,7 @@ def page(info, paint, now):
         lines += ["", paint("Deployments", LILAC), *deployment_lines(info, paint)]
     lines.append("")
 
-    row("Kernel", host.release)
+    row("Kernel", os.uname().release)
     row("Desktop", desktop())
     row("CPU", cpu())
     for name in gpus():
