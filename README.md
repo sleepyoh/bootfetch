@@ -3,6 +3,8 @@
 A fetch tool for bootc-arch, my own Arch Linux bootc image. bootc's mascot is a seal in a container,
 Arch's logo is a peak, and the image is sealed. So the peak is a seal.
 
+![bootfetch in a terminal: a pixel-art seal in a striped crate next to the image, seal and system info](docs/screenshot.png)
+
 One Python file, standard library only. It needs no root and runs no other programs.
 
 ```
